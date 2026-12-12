@@ -15,11 +15,12 @@ type Config struct {
 	SMTPConf mailer.SmtpConfig
 }
 
-func NewConfig() *Config {
+// LoadConfig parses the environment into a Config and reports the problem as an
+// error, so the caller can log an actionable message instead of a stack trace.
+func LoadConfig() (*Config, error) {
 	c := &Config{}
-	err := envconfig.Process("", c)
-	if err != nil {
-		panic(err)
+	if err := envconfig.Process("", c); err != nil {
+		return nil, err
 	}
-	return c
+	return c, nil
 }
