@@ -52,12 +52,6 @@ func newClient() *http.Client {
 	return &http.Client{Transport: transport, Timeout: downloadTimeout()}
 }
 
-// DownloadTimeout exposes the overall download cap so the startup sweep can
-// tell a stale temporary file from one the previous run delivered successfully.
-func DownloadTimeout() time.Duration {
-	return downloadTimeout()
-}
-
 // downloadTimeout reads DOWNLOAD_TIMEOUT, falling back to the default so a bad
 // value degrades into the old behaviour instead of a zero (never expires) cap.
 func downloadTimeout() time.Duration {

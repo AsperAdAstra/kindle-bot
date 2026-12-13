@@ -1,16 +1,19 @@
 package main
 
 import (
+	"errors"
 	"github.com/AsperAdAstra/kindle-bot/internal/app"
 	"github.com/AsperAdAstra/kindle-bot/internal/handler"
 	"github.com/AsperAdAstra/kindle-bot/internal/transport"
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -49,26 +52,37 @@ func (w redactingWriter) Write(p []byte) (int, error) {
 
 // removeStalePartFiles deletes leftovers from an interrupted run. The download
 // cleanup is a defer, so SIGKILL or the second-signal os.Exit leaves partial
-// downloads in the temporary subfolder for good. They live in their own folder,
-// so a delivered user file - including one literally named "scan.part" - can
-// never match this sweep; only genuinely stale temporary files are removed.
-func removeStalePartFiles(dir string, maxAge time.Duration) {
+// downloads in the temporary subfolder for good. No download can be in flight
+// before main runs, so every .part file found here is stale and every one is
+// removed; an age guard would keep a leftover from the crash we just restarted
+// from. They live in their own folder, so a delivered user file - including one
+// literally named "scan.part" - can never match this sweep. The entries are
+// read instead of globbed because the folder name comes from DATA_DIR, where a
+// "[", "?" or "*" would make a glob pattern fail or match unintended paths.
+//
+// This assumes DATA_DIR belongs to one process: the sweep deletes every .part
+// it finds, including a partial download another process is still writing. Two
+// processes sharing DATA_DIR - a manual `go run` next to the container, or an
+// overlapping start - would therefore lose the in-flight download, and the
+// os.Rename that publishes it would fail with ENOENT and surface as "nothing to
+// forward". Keep DATA_DIR per process rather than adding a lock; the container
+// is the only writer this supports.
+func removeStalePartFiles(dir string) {
 	tempDir := transport.TempDir(dir)
-	matches, err := filepath.Glob(filepath.Join(tempDir, "*.part"))
+	entries, err := os.ReadDir(tempDir)
 	if err != nil {
+		// First run: DownloadFile creates the folder on the first download.
+		if errors.Is(err, fs.ErrNotExist) {
+			return
+		}
 		log.Printf("Cannot look for stale temporary files in %q: %s", tempDir, err.Error())
 		return
 	}
-	for _, path := range matches {
-		info, err := os.Stat(path)
-		if err != nil {
-			log.Printf("Cannot stat temporary file %q: %s", path, err.Error())
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".part") {
 			continue
 		}
-		if age := time.Since(info.ModTime()); age < maxAge {
-			log.Printf("Keeping temporary file %q: modified %s ago, less than the %s download cap", path, age.Round(time.Second), maxAge)
-			continue
-		}
+		path := filepath.Join(tempDir, entry.Name())
 		if err := os.Remove(path); err != nil {
 			log.Printf("Cannot remove stale temporary file %q: %s", path, err.Error())
 			continue
@@ -91,9 +105,12 @@ func main() {
 
 	Config, err := app.LoadConfig()
 	if err != nil {
-		log.Fatalf("Invalid configuration: %s. Check the environment variables listed in example.env (BOT_TOKEN, USER_ID, MAIL_FROM, MAIL_TO, SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD)", err.Error())
+		log.Fatalf("Invalid configuration: %s. Check the environment variables listed in example.env (BOT_TOKEN, USER_ID, TIMEOUT, MAIL_FROM, MAIL_TO, SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD)", err.Error())
 	}
 
+	// DATA_DIR is assumed to have a single owning process: the sweep below
+	// removes every partial download at startup. Do not point two concurrent
+	// processes at the same folder, see removeStalePartFiles.
 	if Config.DataDir == "" {
 		Config.DataDir = defaultDataDir
 	}
@@ -101,7 +118,7 @@ func main() {
 	if err := os.MkdirAll(Config.DataDir, 0o755); err != nil {
 		log.Fatalf("Cannot create data folder %q: %s", Config.DataDir, err.Error())
 	}
-	removeStalePartFiles(Config.DataDir, transport.DownloadTimeout())
+	removeStalePartFiles(Config.DataDir)
 
 	apiClient := &http.Client{Timeout: time.Duration(Config.Timeout)*time.Second + apiTimeoutGrace}
 	Bot, err := tgbotapi.NewBotAPIWithClient(Config.Token, tgbotapi.APIEndpoint, apiClient)
