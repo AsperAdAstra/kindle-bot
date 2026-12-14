@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
 	"os"
@@ -106,5 +107,27 @@ func TestRemoveStalePartFiles(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestRedactingWriter pins the log redaction. The standard logger writes one
+// entry per call, so the token has to be replaced before the line reaches
+// stderr: a regression leaks the bot token, the credential that controls the
+// bot.
+func TestRedactingWriter(t *testing.T) {
+	var buf bytes.Buffer
+	writer := redactingWriter{out: &buf}
+
+	line := "Get https://api.telegram.org/bot123456789:AAH-foo_bar/getMe: 401\n"
+	n, err := writer.Write([]byte(line))
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if n != len(line) {
+		t.Errorf("Write returned %d, want %d", n, len(line))
+	}
+	want := "Get https://api.telegram.org/bot<TOKEN>/getMe: 401\n"
+	if buf.String() != want {
+		t.Errorf("redactingWriter wrote %q, want %q", buf.String(), want)
 	}
 }

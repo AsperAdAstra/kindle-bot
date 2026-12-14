@@ -39,7 +39,13 @@ func (h Handler) HandleIncomingMessage(update tgbotapi.Update) error {
 	if update.Message == nil { // If there is no message
 		return errNoMessage
 	}
-	if update.Message.From.ID != h.config.User { // Ignore anyone except blocked user
+	// Telegram leaves Message.From nil for a message sent to a chat
+	// rather than to a user - a channel post carries SenderChat instead -
+	// so the sender is checked before it is dereferenced. A nil
+	// dereference here panics in the worker goroutine and takes the whole
+	// process down, the very failure the removed log.Fatal used to cause.
+	from := update.Message.From
+	if from == nil || from.ID != h.config.User { // Ignore anyone except blocked user
 		return errUnauthorized
 	}
 
@@ -49,7 +55,7 @@ func (h Handler) HandleIncomingMessage(update tgbotapi.Update) error {
 		// Log the cause before replying: otherwise a failed delivery is
 		// indistinguishable from a message without a document. The message is
 		// redacted because Telegram errors embed the bot token in the URL.
-		log.Printf("[%s] %s. Cannot download the document (%s). Response: nothing to forward", update.Message.From.UserName, update.Message.Text, transport.RedactToken(err))
+		log.Printf("[%s] %s. Cannot download the document (%s). Response: nothing to forward", from.UserName, update.Message.Text, transport.RedactToken(err))
 		msg := botHelper.NewMessageReply("nothing to forward", update.Message.Chat.ID, update.Message.MessageID)
 		if _, err := h.bot.Send(msg); err != nil {
 			return err

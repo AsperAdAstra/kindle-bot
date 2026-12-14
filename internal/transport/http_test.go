@@ -1,6 +1,14 @@
 package transport
 
 import (
+	"errors"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -112,5 +120,123 @@ func TestRedactTokenString(t *testing.T) {
 		if again := RedactTokenString(got); again != got {
 			t.Errorf("%s: RedactTokenString is not idempotent: %q became %q", tt.name, got, again)
 		}
+	}
+}
+
+// TestDownloadFile pins the download contract: a successful download is
+// published atomically, and a failed one never touches an already delivered
+// file and never leaves a partial file behind. A regression here mails an
+// error page to Kindle or publishes a half-written document.
+func TestDownloadFile(t *testing.T) {
+	const body = "document bytes"
+
+	t.Run("success publishes the file", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, body)
+		}))
+		defer server.Close()
+
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "scan.pdf")
+		if err := DownloadFile(server.URL+"/file", dest); err != nil {
+			t.Fatalf("DownloadFile: %v", err)
+		}
+		got, err := os.ReadFile(dest)
+		if err != nil {
+			t.Fatalf("Cannot read %q: %v", dest, err)
+		}
+		if string(got) != body {
+			t.Errorf("DownloadFile stored %q, want %q", got, body)
+		}
+		assertNoPartFiles(t, dir)
+	})
+
+	t.Run("error status stores nothing", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "no such file", http.StatusNotFound)
+		}))
+		defer server.Close()
+
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "scan.pdf")
+		err := DownloadFile(server.URL+"/file", dest)
+		if err == nil {
+			t.Fatal("DownloadFile of a 404 response = nil, want an error")
+		}
+		if !strings.Contains(err.Error(), "404") {
+			t.Errorf("DownloadFile error = %v, want it to report the status", err)
+		}
+		if _, statErr := os.Stat(dest); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Errorf("The destination exists after a failed download: %v", statErr)
+		}
+		assertNoPartFiles(t, dir)
+	})
+
+	t.Run("truncated body keeps the delivered file", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Announce more than is written: the client sees a truncated body.
+			w.Header().Set("Content-Length", "64")
+			_, _ = io.WriteString(w, body)
+		}))
+		defer server.Close()
+
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "scan.pdf")
+		if err := os.WriteFile(dest, []byte("delivered"), 0o644); err != nil {
+			t.Fatalf("Cannot create %q: %v", dest, err)
+		}
+		err := DownloadFile(server.URL+"/file", dest)
+		if err == nil {
+			t.Fatal("DownloadFile of a truncated body = nil, want an error")
+		}
+		got, readErr := os.ReadFile(dest)
+		if readErr != nil {
+			t.Fatalf("Cannot read %q: %v", dest, readErr)
+		}
+		if string(got) != "delivered" {
+			t.Errorf("The delivered file changed after a failed download: %q", got)
+		}
+		assertNoPartFiles(t, dir)
+	})
+
+	t.Run("transport failure hides the token", func(t *testing.T) {
+		// A listener that is closed right away leaves a port nothing answers
+		// on, so the connection is refused instead of hanging.
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Cannot reserve a port: %v", err)
+		}
+		addr := listener.Addr().String()
+		listener.Close()
+
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "scan.pdf")
+		err = DownloadFile("http://"+addr+"/file/bot123456789:AAHsecret/getFile", dest)
+		if err == nil {
+			t.Fatal("DownloadFile to a refused port = nil, want an error")
+		}
+		if strings.Contains(err.Error(), "AAHsecret") {
+			t.Errorf("The error leaks the bot token: %v", err)
+		}
+		if _, statErr := os.Stat(dest); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Errorf("The destination exists after a failed download: %v", statErr)
+		}
+		assertNoPartFiles(t, dir)
+	})
+}
+
+// assertNoPartFiles checks that a finished download left no temporary file
+// behind: every failure path has to clean up after itself.
+func assertNoPartFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(TempDir(dir))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+		t.Fatalf("Cannot read %q: %v", TempDir(dir), err)
+	}
+	for _, entry := range entries {
+		t.Errorf("Leftover file %q in the temporary folder", entry.Name())
 	}
 }
